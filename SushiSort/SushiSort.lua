@@ -476,6 +476,12 @@ local function AnyLocked(slots)
     return false
 end
 
+-- Whether anything is on the cursor. In 3.3.5a an item picked up from the guild bank does not count for CursorHasItem(), so GetCursorInfo() is checked too.
+local function CursorBusy()
+    return CursorHasItem() or GetCursorInfo() ~= nil
+end
+
+-- One move: pick up (or split) the source, always drop on the target, then clear the cursor whatever happened, so an item never stays in the player's hand. Returns true when the drop took (nothing was left to clear).
 local function Execute(a)
     ClearCursor()
     if a.count then
@@ -483,18 +489,13 @@ local function Execute(a)
     else
         SlotPickup(a.src)
     end
-    if not CursorHasItem() then
-        Debug("pickup did not take at " .. SlotName(a.src))
-        return false
-    end
     SlotPickup(a.dst)
-    if CursorHasItem() then
-        -- The drop did not take: put the item back where it came from, never leave it on the cursor.
-        ClearCursor()
+    local left = CursorBusy()
+    ClearCursor()
+    if left then
         Debug("drop did not take at " .. SlotName(a.dst))
-        return false
     end
-    return true
+    return not left
 end
 
 local function Tick(self, elapsed)
@@ -509,7 +510,7 @@ local function Tick(self, elapsed)
     end
     job.wait = 0
 
-    if CursorHasItem() then
+    if CursorBusy() then
         job.cursorTime = job.cursorTime + elapsed
         if job.cursorTime > CURSOR_TIMEOUT then
             Abort("something is on your cursor")
