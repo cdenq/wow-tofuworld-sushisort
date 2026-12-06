@@ -1,14 +1,10 @@
 ## Interface: 30300
 ## Title: Sushi Sort
-## Notes: Bag ans Bank Sorting Addon. Access the menu with "/ss"
+## Notes: Bag, bank, and guild bank sorting with stacking, plus Dump All, Dump Like, and Take Like. Options and commands: "/ss".
 ## SavedVariablesPerCharacter: SOCD
-##
-## Version: 3.3.5.0
-## URL: http://www.sushi-regular.com/
-##
-## X-Curse-Packaged-Version: v3.3.5.0
-## X-Curse-Project-Name: Sushi Sort
-## X-Curse-Project-ID: sushi-sort
-## X-Curse-Repository-ID: wow/sushi-sort/mainline
+## SavedVariables: SushiSortAccount
+## Version: 3.3.5.0-tofu1
+## Author: Sushi Regular (original); Tofu Worldview
+## X-Tofu-Source: https://github.com/cdenq/wow-tofuworld-sushisort
 SushiSort.lua
 SushiSort.xml

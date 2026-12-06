@@ -1,558 +1,958 @@
+-- Sushi Sort, Tofu Worldview edition. Bag, bank, and guild bank sorting with stack merging, plus Dump All, Dump Like, and Take Like for the bank and the open guild bank tab.
+-- Original addon by the guildies of <Sushi Regular> on US-Draka (3.3.5.0, 2010). The move engine was rewritten: every step re-reads the live slots, waits for locks to clear, never leaves an item on the cursor, and stops with a reason instead of hanging.
 
-local L = {}
-local bankSort = false;
-local guildSort = false;
-local moves = {};
-local depth = 0;
-local frame = CreateFrame("Frame");
-local t = 0;
-local current = nil;
-local log = {};
+local ADDON = "SushiSort"
+local PREFIX = "|cff33ff99Sushi Sort|r: "
+local BANK = BANK_CONTAINER or -1
+local NUM_BAGS = NUM_BAG_SLOTS or 4
+local NUM_BANK_BAGS = NUM_BANKBAGSLOTS or 7
+local GBANK_SLOTS = MAX_GUILDBANK_SLOTS_PER_TAB or 98
+local RECIPE = "Recipe"
 
-local function Log(msg)
-    table.insert(log, msg);
+local BAG_DELAY = 0.1
+local GBANK_DELAY = 0.6
+local LOCK_TIMEOUT = 8
+local CURSOR_TIMEOUT = 10
+local INFO_TIMEOUT = 3
+local MAX_FAILS = 3
 
-    if (SOCD ~= nil) then
-        SOCD.log = log;
+-- Button positions, relative to each frame's top left. Adjust here if a button overlaps the Blizzard frame.
+local POS = {
+    bagCheck = { 42, -25 },
+    bagSort = { 138, -28 },
+    bankCheck = { 68, -32 },
+    bankSort = { 330, -45 },
+    bankDumpAll = { 90, -45 },
+    bankDumpLike = { 170, -45 },
+    bankTakeLike = { 250, -45 },
+    gbankSort = { 700, -42 },
+    gbankDumpAll = { 460, -42 },
+    gbankDumpLike = { 540, -42 },
+    gbankTakeLike = { 620, -42 },
+}
+
+SOCD_OPTIONSPANEL_TITLE = "Sushi Sort Settings"
+SOCD_OPTIONSPANEL_ENABLE = "Enable Sort"
+SOCD_OPTIONSPANEL_ENABLE_TIP = "Enable or disable this addon without uninstalling it."
+SOCD_OPTIONSPANEL_CREDITS1 = "Sushi Sort was designed and built by the guildies of <Sushi Regular> on US-Draka."
+SOCD_OPTIONSPANEL_CREDITS2 = "Tofu Worldview edition: /ss sort, /ss bank, /ss dumpall, /ss dumplike, /ss takelike, /ss stop."
+
+local debugOn = false
+local job = nil
+local runner = CreateFrame("Frame")
+runner:Hide()
+local scanTip = nil
+local uiBuilt = false
+local bankBuilt = false
+local gbankBuilt = false
+local bagSortButton = nil
+local bankButtons = {}
+local gbankButtons = {}
+
+local function Print(msg)
+    DEFAULT_CHAT_FRAME:AddMessage(PREFIX .. msg)
+end
+
+local function Debug(msg)
+    if debugOn then
+        DEFAULT_CHAT_FRAME:AddMessage("|cff888888Sushi Sort debug: " .. tostring(msg) .. "|r")
     end
 end
 
-local function ClearLog()
-    log = {};
+local function Enabled()
+    return SOCD == nil or SOCD.IsEnabled ~= false
 end
 
-function SOCD_SlashCommand(cmd, arg2)
-    Log("SOCD_SlashCommand("..tostring(cmd)..", "..tostring(arg2)..")");
-    InterfaceOptionsFrame_OpenToCategory("Sushi Sort"); 
+local function IsBagChecked(bag)
+    return not (SOCD and SOCD.bags and SOCD.bags[bag] == false)
 end
 
-local function GetIDFromLink(link)
-    Log("GetIDFromLink("..tostring(link)..")");
-    return link and tonumber(string.match(link, "item:(%d+)"));
+local function SetBagChecked(bag, on)
+    SOCD.bags = SOCD.bags or {}
+    SOCD.bags[bag] = on and true or false
 end
 
-local function DoMoves()
-    Log("DoMoves()");
+-- Guild bank sort locks are account-wide, keyed by guild name and tab, so every character in the guild sees the same locks.
+local function GuildKey(tab)
+    local guild = GetGuildInfo("player") or "?"
+    return guild .. "#" .. tostring(tab)
+end
 
-    while (current ~= nil or #moves > 0) do
-        if current ~= nil then    
-            Log("current.id = "..tostring(current.id));
-            if CursorHasItem() then
-                Log("Cursor Has Item");
-                local type, id = GetCursorInfo();
-                Log("type = "..tostring(type)..", id = "..tostring(id));
-                if (current ~= nil and current.id == id) then
-                    if (current.sourcebag ~= nill) then
-                        Log("PickupContainerItem("..current.targetbag..", "..current.targetslot..")");
+local function IsTabSortLocked(tab)
+    return SushiSortAccount ~= nil and SushiSortAccount.gbankNoSort ~= nil and SushiSortAccount.gbankNoSort[GuildKey(tab)] == true
+end
 
-                        PickupContainerItem(current.targetbag, current.targetslot);
+local function SetTabSortLocked(tab, on)
+    SushiSortAccount = SushiSortAccount or {}
+    SushiSortAccount.gbankNoSort = SushiSortAccount.gbankNoSort or {}
+    SushiSortAccount.gbankNoSort[GuildKey(tab)] = on and true or nil
+end
 
-            	        local link = select(7, GetContainerItemInfo(current.targetbag, current.targetslot));
-                        if (current.id ~= GetIDFromLink(link)) then
-                            return;
-                        end
-                    else
-                        Log("PickupGuildBankItem("..current.targettab..", "..current.targetslot..")");
-    
-                        PickupGuildBankItem(current.targettab, current.targetslot);    
-    
-                	    local link = GetGuildBankItemLink(current.targettab, current.targetslot);
-                        if (current.id ~= GetIDFromLink(link)) then
-                            return;
-                        end
-                    end
-                else
-                    Log("Sort Aborted");
-                    DEFAULT_CHAT_FRAME:AddMessage("Sort Aborted");
-                    moves = {};
-                    current = nil;
-                    frame:Hide();
-                    return;
-                end
-            else
-                if (current.sourcebag ~= nill) then
-        	        local link = select(7, GetContainerItemInfo(current.targetbag, current.targetslot));
-                    if (current.id ~= GetIDFromLink(link)) then
-                        return;
-                    end
-                else
-            	    local link = GetGuildBankItemLink(current.targettab, current.targetslot);
-                    if (current.id ~= GetIDFromLink(link)) then
-                        return;
-                    end
-                end
-                current = nil;
-            end
-        else      
-            Log("current == nil");
-            if (#moves > 0) then
-                Log("("..#moves.." > 0)");
-        
-                current = table.remove(moves, 1);
+---------------------------------------------------------------------------
+-- Item info
+---------------------------------------------------------------------------
 
-                if (current.sourcebag ~= nill) then
-                    Log("PickupContainerItem("..current.sourcebag..", "..current.sourceslot..")");
-                    PickupContainerItem(current.sourcebag, current.sourceslot);
-                    if CursorHasItem() == false then
-                        return;
-                    end 
-                    
-                    Log("PickupContainerItem("..current.targetbag..", "..current.targetslot..")");
-                    PickupContainerItem(current.targetbag, current.targetslot);
-        	        local link = select(7, GetContainerItemInfo(current.targetbag, current.targetslot));
-                    if (current.id == GetIDFromLink(link)) then
-                        Log("current = nil");
-                        current = nil;
-                    else
-                        return;
-                    end
-                else
-                    Log("PickupGuildBankItem("..current.sourcetab..", "..current.sourceslot..")");
-                    PickupGuildBankItem(current.sourcetab, current.sourceslot);    
-                    Log("PickupGuildBankItem("..current.targettab..", "..current.targetslot..")");
-                    PickupGuildBankItem(current.targettab, current.targetslot);    
-            	    local link = GetGuildBankItemLink(current.targettab, current.targetslot);
-                    if (current.id == GetIDFromLink(link)) then
-                        Log("current = nil");
-                        current = nil;
-                    else                        
-                        return;
-                    end
-                end
+local function IDFromLink(link)
+    return link and tonumber(string.match(link, "item:(%d+)"))
+end
 
-            end        
-        end
+local function RequestItem(id)
+    if scanTip and id then
+        scanTip:SetOwner(WorldFrame, "ANCHOR_NONE")
+        scanTip:SetHyperlink("item:" .. id)
+        scanTip:Hide()
     end
-    Log("Sorted!");
-    DEFAULT_CHAT_FRAME:AddMessage("Sorted!");
-    frame:Hide();
 end
 
-local function CompareItems(lItem, rItem)
-    Log("CompareItems("..lItem.name..", "..rItem.name..")");
+-- Returns a table with name, quality, type, subtype, maxStack, equipSlot, or nil while the client has not cached the item.
+local function ItemInfo(id)
+    local name, _, quality, _, _, itype, subtype, maxStack, equipSlot = GetItemInfo(id)
+    if not name then
+        return nil
+    end
+    return { name = name, quality = quality or 0, type = itype or "", subtype = subtype or "", maxStack = maxStack or 1, equipSlot = equipSlot or "" }
+end
 
-    if (rItem.id == nil) then
-        Log("(rItem.id == nil)");
-        return true;
-    elseif (lItem.id == nil) then
-        Log("(lItem.id == nil)");
-        return false;
-    elseif (lItem.quality ~= rItem.quality) then
-        Log("(lItem.quality ~= rItem.quality)");
-        return (lItem.quality > rItem.quality);
-    elseif (lItem.class ~= rItem.class) then
-        Log("(lItem.class ~= rItem.class)");
-        return (lItem.class < rItem.class);
-    elseif (lItem.subclass ~= rItem.subclass) then
-        Log("(lItem.subclass ~= rItem.subclass)");
-        return (lItem.subclass < rItem.subclass);
-    elseif (lItem.name ~= rItem.name) then
-        Log("(lItem.name ~= rItem.name)");
-        return (lItem.name < rItem.name);
-    elseif ((lItem.count) ~= (rItem.count)) then
-        Log("((lItem.count) ~= (rItem.count))");
-        return ((lItem.count) >= (rItem.count));
+-- Sort key: recipes form one block after everything else, by profession (alphabetical), then quality, then name. Other items keep the original order: quality (best first), type, subtype, name. Uncached items go last, by item ID. The item ID is the last field, so two keys are equal exactly when the item is the same.
+local function MakeKey(id, info)
+    if not info then
+        return { 3, id, id = id }
+    elseif info.type == RECIPE then
+        return { 2, info.subtype, -info.quality, info.name, id, id = id }
     else
-        Log("return true");
-        return true;
+        return { 1, -info.quality, info.type, info.subtype, info.name, id, id = id }
     end
 end
 
-local function BeginSort()
-    Log("BeginSort()");
-    current = nil;
-    moves = {};
-    ClearCursor();
-end
-
-local function SortBag(bag)
-    Log("SortBag(bag)");
-    
-    for i=1,#bag,1 do
-        Log("i="..i);
-        local lowest = i;
-        for j=#bag,i+1,-1 do
-            Log("j="..j);
-            if (CompareItems(bag[lowest],bag[j]) == false) then
-                Log("lowest="..j);
-                lowest = j;
+local function KeyLess(a, b)
+    local n = math.max(#a, #b)
+    for i = 1, n do
+        local x, y = a[i], b[i]
+        if x ~= y then
+            if x == nil then return true end
+            if y == nil then return false end
+            if type(x) ~= type(y) then
+                return tostring(x) < tostring(y)
             end
-        end
-        if (i ~= lowest) then
-            Log("(i ~= lowest)");
-
-            -- store move
-            move = {};
-            move.id = bag[lowest].id;
-            move.name = bag[lowest].name;
-            move.sourcebag = bag[lowest].bag;
-            move.sourcetab = bag[lowest].tab;
-            move.sourceslot = bag[lowest].slot;
-            move.targetbag = bag[i].bag;
-            move.targettab = bag[i].tab;
-            move.targetslot = bag[i].slot;
-            table.insert(moves, move);
-            Log("move "..move.name.." from "..move.sourceslot.." to "..move.targetslot);
-            
-            -- swap items
-            local tmp = bag[i];
-            bag[i] = bag[lowest];
-            bag[lowest] = tmp;
-
-            Log("bag[i] = "..bag[i].name.."("..bag[i].slot.."), bag[lowest] = "..bag[lowest].name.."("..bag[lowest].slot..")");
-
-            -- swap slots
-            tmp = bag[i].slot;
-            bag[i].slot = bag[lowest].slot;
-            bag[lowest].slot = tmp;
-            tmp = bag[i].bag;
-            bag[i].bag = bag[lowest].bag;
-            bag[lowest].bag = tmp;
-            tmp = bag[i].tab;
-            bag[i].tab = bag[lowest].tab;
-            bag[lowest].tab = tmp;
-
-            Log("bag[i] = "..bag[i].name.."("..bag[i].slot.."), bag[lowest] = "..bag[lowest].name.."("..bag[lowest].slot..")");
+            return x < y
         end
     end
+    return false
 end
 
-local function CreateBagFromID(bagID)
-    Log("CreateBagFromID("..bagID..")");
+---------------------------------------------------------------------------
+-- Slots: a slot is { bag = b, slot = s } or { tab = t, slot = s }
+---------------------------------------------------------------------------
 
-    local items = GetContainerNumSlots(bagID);
-    local bag = {};
-
-    Log("items = "..items);
-
-	for i=1, items, 1 do
-	    local item = {};
-
-        Log("i = "..i);
-
-	    local _, count, _, _, _, _, link = GetContainerItemInfo(bagID, i);
-	    item.bag = bagID;
-	    item.slot = i;
-	    item.name = "<EMPTY>";
-        item.id = GetIDFromLink(link);
-        if (item.id ~= nil) then
-            item.count = count;
-            item.name, _, item.quality, _, _, item.class, item.subclass, _, item.type, _, item.price = GetItemInfo(item.id);
-        end
-
-        Log("item = "..item.name);
-
-        table.insert(bag, item);
+local function SlotName(s)
+    if s.tab then
+        return "tab " .. s.tab .. " slot " .. s.slot
     end
-    return bag;
+    return "bag " .. s.bag .. " slot " .. s.slot
 end
 
-local function CreateBagFromTab(tab)
-    Log("CreateBagFromTab("..tab..")");
-
-    local items = MAX_GUILDBANK_SLOTS_PER_TAB;
-    local bag = {};
-
-    Log("items = "..items);
-
-	for i=1, items, 1 do
-	    local item = {};
-
-        Log("i = "..i);
-
-	    local _, count = GetGuildBankItemInfo(tab, i);
-	    local link = GetGuildBankItemLink(tab, i);
-	    item.tab = tab;
-	    item.slot = i;
-	    item.name = "<EMPTY>";
-        item.id = GetIDFromLink(link);
-        if (item.id ~= nil) then
-            item.count = count;
-            item.name, _, item.quality, _, _, item.class, item.subclass, _, item.type, _, item.price = GetItemInfo(item.id);
-        end
-        table.insert(bag, item);
-
-        Log("item = "..item.name);
-    end
-    return bag;
-end
-
-local function SOCD_BagSortButton(self) 
-    ClearLog();
-
-    Log("SOCD_BagSortButton(self)");
-    local bags = {};
-
-	for i=0, NUM_BAG_FRAMES, 1 do
-	    local framenum = i + 1;
-        if _G["ContainerFrame"..framenum.."SortCheck"]:GetChecked() then
-            Log("Bag #"..i.." is checked");
-            local bag = CreateBagFromID(i);
-            local type = select(2, GetContainerNumFreeSlots(i));
-            if type == nil then
-                type = "ALL"
-            else
-                type = tostring(type);
-            end
-            Log("type = "..type);
-            if bags[type] == nil then
-                Log("bags[type] == nil");
-                bags[type] = bag; 
-            else
-                Log("bags[type] ~= nil");
-                Log("#bags[type] = "..#bags[type]);
-                for j=1, #bag, 1 do
-                    table.insert(bags[type], bag[j]);
-                end
-                Log("#bags[type] = "..#bags[type]);
-            end
-        end
-    end
-
-    BeginSort();
-    for k,v in pairs(bags) do
-	    if v ~= nil then
-            Log("k = "..k..", v ~= nli");
-	        SortBag(v);
-	    end   
-    end        
-    frame:Show();
-end
-
-local function SOCD_BankSortButton(self) 
-    ClearLog();
-
-    Log("SOCD_BankSortButton(self)");
-    local bags = {};
-
-    if _G["BankFrameSortCheck"]:GetChecked() then
-          Log("Bank is checked");
-        bags["ALL"] = CreateBagFromID(-1);
-    end
-    
-	for i=NUM_BAG_FRAMES+1, NUM_CONTAINER_FRAMES, 1 do
-	    local framenum = i + 1;
-	    local frame = _G["ContainerFrame"..framenum.."SortCheck"];
-        if (frame ~= nil and frame:GetChecked()) then
-            Log("Bag #"..i.." is checked");
-            local bag = CreateBagFromID(i);
-            local type = select(2, GetContainerNumFreeSlots(i));
-            if type == nil then
-                type = "ALL"
-            else
-                type = tostring(type);
-            end
-            Log("type = "..type);
-            if bags[type] == nil then
-                Log("bags[type] == nil");
-                bags[type] = bag; 
-            else
-                Log("bags[type] ~= nil");
-                Log("#bags[type] = "..#bags[type]);
-                for j=1, #bag, 1 do
-                    table.insert(bags[type], bag[j]);
-                end
-                Log("#bags[type] = "..#bags[type]);
-            end
-        end
-    end
-
-    BeginSort();
-    for k,v in pairs(bags) do
-	    if v ~= nil then
-            Log("k = "..k..", v ~= nli");
-	        SortBag(v);
-	    end   
-    end        
-    frame:Show();
-
-end
-
-local function SOCD_GuildSortButton(self) 
-    ClearLog();
-
-    Log("SOCD_GuildSortButton(self)");
-    local bag = CreateBagFromTab(GetCurrentGuildBankTab());
-    SortBag(bag);
-    frame:Show();
-end
-
-local function CreateSortCheck(name, parent, x, y)
-    Log("CreateSortButton("..name..", parent, "..x..", "..y..", handler)");
-
-    parent.sortButton = CreateFrame("CheckButton", name, parent, "SOCDCheckTemplate");
-    parent.sortButton.parentFrame = parent;
-    parent.sortButton:SetChecked(true);
-	parent.sortButton.tooltipText = "Include this bag when sorting?";
-    parent.sortButton:ClearAllPoints();
-    parent.sortButton:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y);
-
-    if SOCD.IsEnabled then
-        parent.sortButton:Show();
+local function SlotRead(s)
+    local count, locked, link
+    if s.tab then
+        local _
+        _, count, locked = GetGuildBankItemInfo(s.tab, s.slot)
+        link = GetGuildBankItemLink(s.tab, s.slot)
     else
-        parent.sortButton:Hide();
+        local _
+        _, count, locked, _, _, _, link = GetContainerItemInfo(s.bag, s.slot)
+    end
+    local id = IDFromLink(link)
+    if not id then
+        return nil, 0, locked and true or false
+    end
+    return id, count or 1, locked and true or false
+end
+
+local function SlotPickup(s)
+    if s.tab then
+        PickupGuildBankItem(s.tab, s.slot)
+    else
+        PickupContainerItem(s.bag, s.slot)
     end
 end
 
-local function CreateSortButton(name, parent, x, y, handler)
-    Log("CreateSortButton("..name..", parent, "..x..", "..y..", handler)");
-
-    parent.sortButton = CreateFrame("Button", name, parent, "UIPanelButtonTemplate");
-    parent.sortButton.parentFrame = parent;
-    parent.sortButton:SetWidth(45);
-    parent.sortButton:SetHeight(18);
-    parent.sortButton:SetText("Sort");
-    parent.sortButton:ClearAllPoints();
-    parent.sortButton:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y);
-
-    if SOCD.IsEnabled then
-        parent.sortButton:Show();
+local function SlotSplit(s, n)
+    if s.tab then
+        SplitGuildBankItem(s.tab, s.slot, n)
     else
-        parent.sortButton:Hide();
+        SplitContainerItem(s.bag, s.slot, n)
+    end
+end
+
+local function BagType(bag)
+    if bag == BANK or bag == 0 then
+        return 0
+    end
+    local _, bagType = GetContainerNumFreeSlots(bag)
+    return bagType or 0
+end
+
+-- Can this item go into this slot's container (special bags hold only their own family, and never other bags)?
+local function CanPut(id, info, s)
+    if s.tab then
+        return true
+    end
+    local bagType = BagType(s.bag)
+    if bagType == 0 then
+        return true
+    end
+    if info and info.equipSlot == "INVTYPE_BAG" then
+        return false
+    end
+    local family = GetItemFamily(id)
+    return family ~= nil and bit.band(family, bagType) > 0
+end
+
+-- Items the guild bank refuses: soulbound, quest, account bound, conjured.
+local REFUSE_LINES = nil
+local function GuildBankRefuses(s)
+    if not scanTip or s.tab then
+        return false
+    end
+    if not REFUSE_LINES then
+        REFUSE_LINES = {}
+        for _, v in ipairs({ ITEM_SOULBOUND or "Soulbound", ITEM_BIND_QUEST or "Quest Item", ITEM_BIND_TO_ACCOUNT or "Account Bound", ITEM_CONJURED or "Conjured Item" }) do
+            REFUSE_LINES[v] = true
+        end
+    end
+    scanTip:SetOwner(WorldFrame, "ANCHOR_NONE")
+    scanTip:SetBagItem(s.bag, s.slot)
+    local refused = false
+    for i = 1, scanTip:NumLines() do
+        local line = _G[scanTip:GetName() .. "TextLeft" .. i]
+        local text = line and line:GetText()
+        if text and REFUSE_LINES[text] then
+            refused = true
+            break
+        end
+    end
+    scanTip:Hide()
+    return refused
+end
+
+---------------------------------------------------------------------------
+-- Scopes
+---------------------------------------------------------------------------
+
+local function BagSlots(bag, list)
+    for i = 1, GetContainerNumSlots(bag) or 0 do
+        table.insert(list, { bag = bag, slot = i })
+    end
+end
+
+local function InventoryBags()
+    local bags = {}
+    for bag = 0, NUM_BAGS do
+        if (GetContainerNumSlots(bag) or 0) > 0 and IsBagChecked(bag) then
+            table.insert(bags, bag)
+        end
+    end
+    return bags
+end
+
+local function BankBags()
+    local bags = {}
+    if IsBagChecked(BANK) then
+        table.insert(bags, BANK)
+    end
+    for bag = NUM_BAGS + 1, NUM_BAGS + NUM_BANK_BAGS do
+        if (GetContainerNumSlots(bag) or 0) > 0 and IsBagChecked(bag) then
+            table.insert(bags, bag)
+        end
+    end
+    return bags
+end
+
+local function SlotsOf(bags)
+    local list = {}
+    for _, bag in ipairs(bags) do
+        BagSlots(bag, list)
+    end
+    return list
+end
+
+-- Groups bags by bag type (normal bags together, each special bag type together), in bag order.
+local function GroupsOf(bags)
+    local groups, byType = {}, {}
+    for _, bag in ipairs(bags) do
+        local t = BagType(bag)
+        if not byType[t] then
+            byType[t] = {}
+            table.insert(groups, byType[t])
+        end
+        BagSlots(bag, byType[t])
+    end
+    return groups
+end
+
+local function TabSlots(tab)
+    local list = {}
+    for i = 1, GBANK_SLOTS do
+        table.insert(list, { tab = tab, slot = i })
+    end
+    return list
+end
+
+---------------------------------------------------------------------------
+-- Snapshot: live contents of a list of slots
+---------------------------------------------------------------------------
+
+local function Snapshot(slots)
+    local snap = { uncached = false }
+    for i, s in ipairs(slots) do
+        local id, count, locked = SlotRead(s)
+        local e = { slot = s, id = id, count = count, locked = locked }
+        if id then
+            e.info = ItemInfo(id)
+            if not e.info then
+                snap.uncached = true
+                RequestItem(id)
+            end
+        end
+        snap[i] = e
+    end
+    return snap
+end
+
+---------------------------------------------------------------------------
+-- Jobs. Each job's Next(job) reads the live slots and returns the next action ({ src, dst, count }), "wait", or nil when finished. Nothing is planned ahead, so loot, a player's own clicks, or a slow server never leave the job working from a stale plan.
+---------------------------------------------------------------------------
+
+local function SortNext(j)
+    local all = {}
+    local snaps = {}
+    for g, group in ipairs(j.groups) do
+        snaps[g] = Snapshot(group)
+        if snaps[g].uncached then all.uncached = true end
+    end
+    if all.uncached and j.age < INFO_TIMEOUT then
+        return "wait"
+    end
+    for _, snap in ipairs(snaps) do
+        -- Merge: two partial stacks of the same item, the last onto the first.
+        local partials = {}
+        for i, e in ipairs(snap) do
+            if e.id and e.info and e.info.maxStack > 1 and e.count < e.info.maxStack then
+                partials[e.id] = partials[e.id] or {}
+                table.insert(partials[e.id], i)
+            end
+        end
+        for i, e in ipairs(snap) do
+            local p = e.id and partials[e.id]
+            if p and #p >= 2 and p[1] == i then
+                local dst, src = snap[p[1]], snap[p[#p]]
+                local n = math.min(src.count, dst.info.maxStack - dst.count)
+                return { src = src.slot, dst = dst.slot, count = (n < src.count) and n or nil, what = "merge" }
+            end
+        end
+        -- Order: the sorted keys of what is there now, then empty slots. Two stacks of the same item have equal keys, so they are never swapped with each other.
+        local keys = {}
+        for _, e in ipairs(snap) do
+            if e.id then
+                e.key = MakeKey(e.id, e.info)
+                table.insert(keys, e.key)
+            end
+        end
+        table.sort(keys, KeyLess)
+        for i, e in ipairs(snap) do
+            local want = keys[i]
+            local haveId = e.id
+            local wantId = want and want.id
+            if haveId ~= wantId then
+                for k = i + 1, #snap do
+                    if snap[k].id == wantId then
+                        return { src = snap[k].slot, dst = e.slot, what = "sort" }
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Moves items from src slots to dst slots. A matching partial stack in dst is topped off first, then the first empty dst slot that accepts the item.
+local function TransferNext(j)
+    local src = Snapshot(j.src)
+    local dst = Snapshot(j.dst)
+    if (src.uncached or dst.uncached) and j.age < INFO_TIMEOUT then
+        return "wait"
+    end
+    if j.checkWithdraw and j.checkWithdraw() then
+        j.stopReason = "no guild bank withdrawals left today"
+        return nil
+    end
+    j.full = false
+    for _, e in ipairs(src) do
+        local key = SlotName(e.slot)
+        if e.id and not j.skip[key] and (not j.filter or j.filter[e.id]) then
+            if j.toGuildBank and GuildBankRefuses(e.slot) then
+                j.skip[key] = true
+                j.refused = (j.refused or 0) + 1
+            else
+                local maxStack = e.info and e.info.maxStack or 1
+                for _, d in ipairs(dst) do
+                    if d.id == e.id and d.count < maxStack then
+                        local n = math.min(e.count, maxStack - d.count)
+                        return { src = e.slot, dst = d.slot, count = (n < e.count) and n or nil, what = "top off" }
+                    end
+                end
+                for _, d in ipairs(dst) do
+                    if not d.id and CanPut(e.id, e.info, d.slot) then
+                        return { src = e.slot, dst = d.slot, what = "move" }
+                    end
+                end
+                j.full = true
+            end
+        end
+    end
+    return nil
+end
+
+local function IDSet(slots)
+    local set = {}
+    for _, s in ipairs(slots) do
+        local id = SlotRead(s)
+        if id then set[id] = true end
+    end
+    return set
+end
+
+---------------------------------------------------------------------------
+-- Runner
+---------------------------------------------------------------------------
+
+local function Fingerprint(a)
+    local sid, sc = SlotRead(a.src)
+    local did, dc = SlotRead(a.dst)
+    return SlotName(a.src) .. "=" .. tostring(sid) .. "x" .. sc .. ">" .. SlotName(a.dst) .. "=" .. tostring(did) .. "x" .. dc
+end
+
+local function Finish(msg)
+    if job then
+        Debug("finished " .. job.name .. " after " .. job.moves .. " moves")
+    end
+    job = nil
+    runner:Hide()
+    ClearCursor()
+    if msg then
+        Print(msg)
+    end
+end
+
+local function Abort(reason)
+    if job then
+        Finish(job.name .. " stopped: " .. reason .. ".")
+    end
+end
+
+local function DoneMessage(j)
+    if j.kind == "sort" then
+        return "Sorted!"
+    end
+    local msg = j.name .. ": moved " .. j.moves .. " stack" .. (j.moves == 1 and "" or "s")
+    if j.stopReason then
+        msg = msg .. "; stopped, " .. j.stopReason
+    elseif j.full then
+        msg = msg .. "; " .. (j.toInventory and "your bags are" or "the bank is") .. " full"
+    end
+    local skipped = 0
+    for _ in pairs(j.skip) do skipped = skipped + 1 end
+    if skipped > 0 then
+        msg = msg .. "; skipped " .. skipped .. " stack" .. (skipped == 1 and "" or "s") .. " the " .. (j.toGuildBank and "guild bank" or "bank") .. " would not take"
+    end
+    return msg .. "."
+end
+
+local function AnyLocked(slots)
+    for _, s in ipairs(slots) do
+        local _, _, locked = SlotRead(s)
+        if locked then return true end
+    end
+    return false
+end
+
+local function Execute(a)
+    ClearCursor()
+    if a.count then
+        SlotSplit(a.src, a.count)
+    else
+        SlotPickup(a.src)
+    end
+    if not CursorHasItem() then
+        Debug("pickup did not take at " .. SlotName(a.src))
+        return false
+    end
+    SlotPickup(a.dst)
+    if CursorHasItem() then
+        -- The drop did not take: put the item back where it came from, never leave it on the cursor.
+        ClearCursor()
+        Debug("drop did not take at " .. SlotName(a.dst))
+        return false
+    end
+    return true
+end
+
+local function Tick(self, elapsed)
+    if not job then
+        self:Hide()
+        return
+    end
+    job.age = job.age + elapsed
+    job.wait = job.wait - elapsed
+    if job.wait > 0 then
+        return
+    end
+    job.wait = 0
+
+    if CursorHasItem() then
+        job.cursorTime = job.cursorTime + elapsed
+        if job.cursorTime > CURSOR_TIMEOUT then
+            Abort("something is on your cursor")
+        end
+        return
+    end
+    job.cursorTime = 0
+
+    if AnyLocked(job.slots) then
+        job.lockTime = job.lockTime + elapsed
+        if job.lockTime > LOCK_TIMEOUT then
+            Abort("items stayed locked, the server did not answer")
+        end
+        return
+    end
+    job.lockTime = 0
+
+    local a = job.Next(job)
+    if a == nil then
+        Finish(DoneMessage(job))
+        return
+    elseif a == "wait" then
+        return
     end
 
-    parent.sortButton:SetScript("OnClick", handler);
+    local fp = Fingerprint(a)
+    if fp == job.lastFp then
+        job.fails = job.fails + 1
+    else
+        job.fails = 0
+    end
+    if job.fails >= MAX_FAILS then
+        if job.kind == "sort" then
+            Abort("the game refused a move at " .. SlotName(a.dst))
+            return
+        end
+        job.skip[SlotName(a.src)] = true
+        job.fails = 0
+        job.lastFp = nil
+        return
+    end
+    job.lastFp = fp
+    Debug(a.what .. " " .. fp .. (a.count and (" count " .. a.count) or ""))
+    if Execute(a) then
+        job.moves = job.moves + 1
+    end
+    job.wait = job.delay
+end
+
+runner:SetScript("OnUpdate", Tick)
+
+local function Start(j)
+    if job then
+        Print(job.name .. " is still running (/ss stop to cancel).")
+        return
+    end
+    j.age, j.wait, j.moves, j.fails = 0, 0, 0, 0
+    j.cursorTime, j.lockTime = 0, 0
+    j.skip = j.skip or {}
+    j.slots = j.slots or {}
+    job = j
+    ClearCursor()
+    runner:Show()
+    Debug("started " .. j.name)
+end
+
+---------------------------------------------------------------------------
+-- Commands
+---------------------------------------------------------------------------
+
+local function BankOpen()
+    return BankFrame and BankFrame:IsShown()
+end
+
+local function GuildBankOpen()
+    return GuildBankFrame and GuildBankFrame:IsShown()
+end
+
+local function CurrentTab()
+    local tab = GetCurrentGuildBankTab and GetCurrentGuildBankTab()
+    if not tab or tab > (GetNumGuildBankTabs() or 0) then
+        return nil
+    end
+    return tab
+end
+
+local function AllSlots(groups)
+    local list = {}
+    for _, g in ipairs(groups) do
+        for _, s in ipairs(g) do table.insert(list, s) end
+    end
+    return list
+end
+
+local function SortBags()
+    if not Enabled() then return end
+    local groups = GroupsOf(InventoryBags())
+    Start({ name = "Sort", kind = "sort", groups = groups, slots = AllSlots(groups), Next = SortNext, delay = BAG_DELAY })
+end
+
+local function SortBank()
+    if not Enabled() then return end
+    if BankOpen() then
+        local groups = GroupsOf(BankBags())
+        Start({ name = "Bank sort", kind = "sort", groups = groups, slots = AllSlots(groups), Next = SortNext, delay = BAG_DELAY })
+    elseif GuildBankOpen() then
+        local tab = CurrentTab()
+        if not tab then
+            Print("open a guild bank tab first.")
+            return
+        end
+        if IsTabSortLocked(tab) then
+            Debug("tab " .. tab .. " is locked against sorting")
+            return
+        end
+        local slots = TabSlots(tab)
+        Start({ name = "Guild bank sort", kind = "sort", groups = { slots }, slots = slots, Next = SortNext, delay = GBANK_DELAY })
+    else
+        Print("open the bank or the guild bank first.")
+    end
+end
+
+local function WithdrawsLeft(tab)
+    return function()
+        local _, _, _, _, _, remaining = GetGuildBankTabInfo(tab)
+        return remaining == 0
+    end
+end
+
+-- mode: "dumpall", "dumplike", or "takelike"
+local function Transfer(mode)
+    if not Enabled() then return end
+    local inv = SlotsOf(InventoryBags())
+    local other, toGuildBank, label
+    local j = { kind = "transfer", Next = TransferNext }
+    if BankOpen() then
+        other = SlotsOf(BankBags())
+        j.delay = BAG_DELAY
+        label = "bank"
+    elseif GuildBankOpen() then
+        local tab = CurrentTab()
+        if not tab then
+            Print("open a guild bank tab first.")
+            return
+        end
+        other = TabSlots(tab)
+        j.delay = GBANK_DELAY
+        toGuildBank = true
+        label = "guild bank"
+        local _, _, _, canDeposit = GetGuildBankTabInfo(tab)
+        if mode ~= "takelike" and canDeposit == nil then
+            Print("you cannot deposit into this guild bank tab.")
+            return
+        end
+        if mode == "takelike" then
+            j.checkWithdraw = WithdrawsLeft(tab)
+        end
+    else
+        Print("open the bank or the guild bank first.")
+        return
+    end
+    if mode == "dumpall" then
+        j.name, j.src, j.dst = "Dump All", inv, other
+    elseif mode == "dumplike" then
+        j.name, j.src, j.dst = "Dump Like", inv, other
+        j.filter = IDSet(other)
+    else
+        j.name, j.src, j.dst = "Take Like", other, inv
+        j.filter = IDSet(inv)
+        j.toInventory = true
+    end
+    j.toGuildBank = toGuildBank and not j.toInventory
+    j.slots = {}
+    for _, s in ipairs(inv) do table.insert(j.slots, s) end
+    for _, s in ipairs(other) do table.insert(j.slots, s) end
+    Debug(j.name .. " with the " .. label)
+    Start(j)
+end
+
+---------------------------------------------------------------------------
+-- UI
+---------------------------------------------------------------------------
+
+local function UpdateGuildSortButton()
+    local b = gbankButtons.sort
+    if not b then return end
+    local tab = CurrentTab()
+    local fs = b:GetFontString()
+    if tab and IsTabSortLocked(tab) then
+        if fs then fs:SetTextColor(0.5, 0.5, 0.5) end
+    else
+        if fs then fs:SetTextColor(1, 0.82, 0) end
+    end
+end
+
+local function MakeButton(name, parent, text, width, pos, onClick, tip)
+    local b = CreateFrame("Button", name, parent, "UIPanelButtonTemplate")
+    b:SetWidth(width)
+    b:SetHeight(18)
+    b:SetText(text)
+    b:ClearAllPoints()
+    b:SetPoint("TOPLEFT", parent, "TOPLEFT", pos[1], pos[2])
+    b:SetScript("OnClick", onClick)
+    if tip then
+        b:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetText(tip, nil, nil, nil, nil, true)
+            GameTooltip:Show()
+        end)
+        b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    end
+    return b
+end
+
+local function MakeCheck(name, parent, pos, bag)
+    local c = CreateFrame("CheckButton", name, parent, "SOCDCheckTemplate")
+    c.tooltipText = "Include this bag when sorting, dumping, and taking?"
+    c:ClearAllPoints()
+    c:SetPoint("TOPLEFT", parent, "TOPLEFT", pos[1], pos[2])
+    c.bag = bag
+    c:SetChecked(IsBagChecked(bag))
+    c:SetScript("OnClick", function(self)
+        if self.bag then
+            SetBagChecked(self.bag, self:GetChecked() and true or false)
+        end
+    end)
+    return c
+end
+
+local function ShowAll(on)
+    for i = 1, NUM_CONTAINER_FRAMES do
+        local f = _G["ContainerFrame" .. i]
+        local c = f and f.socdCheck
+        if c then
+            if on and c.bag and c.bag >= 0 then c:Show() else c:Hide() end
+        end
+    end
+    if bagSortButton then
+        if on and bagSortButton:GetParent() and bagSortButton:GetParent():GetID() == 0 then bagSortButton:Show() else bagSortButton:Hide() end
+    end
+    for _, b in pairs(bankButtons) do
+        if on then b:Show() else b:Hide() end
+    end
+    for _, b in pairs(gbankButtons) do
+        if on then b:Show() else b:Hide() end
+    end
+end
+
+-- Container frames are handed out in the order bags are opened, so each frame's checkbox follows the bag it shows now (frame:GetID()).
+local function OnContainerGenerated(frame, size, id)
+    if not uiBuilt or not frame then return end
+    local c = frame.socdCheck
+    if c then
+        c.bag = id
+        c:SetChecked(IsBagChecked(id))
+        if Enabled() and id and id >= 0 then c:Show() else c:Hide() end
+    end
+    if bagSortButton then
+        if id == 0 then
+            bagSortButton:SetParent(frame)
+            bagSortButton:ClearAllPoints()
+            bagSortButton:SetPoint("TOPLEFT", frame, "TOPLEFT", POS.bagSort[1], POS.bagSort[2])
+            if Enabled() then bagSortButton:Show() else bagSortButton:Hide() end
+        elseif bagSortButton:GetParent() == frame then
+            bagSortButton:Hide()
+        end
+    end
+end
+
+local function BuildBagUI()
+    if uiBuilt then return end
+    uiBuilt = true
+    for i = 1, NUM_CONTAINER_FRAMES do
+        local f = _G["ContainerFrame" .. i]
+        if f then
+            f.socdCheck = MakeCheck("ContainerFrame" .. i .. "SortCheck", f, POS.bagCheck, nil)
+            f.socdCheck:Hide()
+        end
+    end
+    bagSortButton = MakeButton("ContainerFrame1SortButton", ContainerFrame1, "Sort", 45, POS.bagSort, function() SortBags() end, "Sort and stack the checked bags.")
+    bagSortButton:Hide()
+    if ContainerFrame_GenerateFrame then
+        hooksecurefunc("ContainerFrame_GenerateFrame", OnContainerGenerated)
+    end
+    for i = 1, NUM_CONTAINER_FRAMES do
+        local f = _G["ContainerFrame" .. i]
+        if f and f:IsShown() then
+            OnContainerGenerated(f, nil, f:GetID())
+        end
+    end
+end
+
+local function BuildBankUI()
+    if bankBuilt or not BankFrame then return end
+    bankBuilt = true
+    bankButtons.check = MakeCheck("BankFrameSortCheck", BankFrame, POS.bankCheck, BANK)
+    bankButtons.sort = MakeButton("BankFrameSortButton", BankFrame, "Sort", 45, POS.bankSort, function() SortBank() end, "Sort and stack the checked bank slots and bank bags.")
+    bankButtons.dumpall = MakeButton("BankFrameDumpAllButton", BankFrame, "Dump All", 75, POS.bankDumpAll, function() Transfer("dumpall") end, "Move everything from your checked bags into the checked bank slots and bank bags.")
+    bankButtons.dumplike = MakeButton("BankFrameDumpLikeButton", BankFrame, "Dump Like", 75, POS.bankDumpLike, function() Transfer("dumplike") end, "Move items from your checked bags that the bank already holds.")
+    bankButtons.takelike = MakeButton("BankFrameTakeLikeButton", BankFrame, "Take Like", 75, POS.bankTakeLike, function() Transfer("takelike") end, "Take every stack from the bank that matches an item in your checked bags.")
+    ShowAll(Enabled())
+end
+
+local function OnGuildSortClick(self, button)
+    local tab = CurrentTab()
+    if button == "RightButton" then
+        if not tab then return end
+        local on = not IsTabSortLocked(tab)
+        SetTabSortLocked(tab, on)
+        UpdateGuildSortButton()
+        Print("guild bank tab " .. tab .. (on and " will not be sorted (right-click Sort to allow it again)." or " can be sorted again."))
+        return
+    end
+    if tab and IsTabSortLocked(tab) then
+        return
+    end
+    SortBank()
+end
+
+local function BuildGuildBankUI()
+    if gbankBuilt or not GuildBankFrame then return end
+    gbankBuilt = true
+    gbankButtons.sort = MakeButton("GBankFrameSortButton", GuildBankFrame, "Sort", 45, POS.gbankSort, OnGuildSortClick, "Left-click: sort and stack this tab.\nRight-click: turn sorting off or on for this tab (grey means off).")
+    gbankButtons.sort:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    gbankButtons.dumpall = MakeButton("GBankFrameDumpAllButton", GuildBankFrame, "Dump All", 75, POS.gbankDumpAll, function() Transfer("dumpall") end, "Move everything the guild bank accepts from your checked bags into this tab.")
+    gbankButtons.dumplike = MakeButton("GBankFrameDumpLikeButton", GuildBankFrame, "Dump Like", 75, POS.gbankDumpLike, function() Transfer("dumplike") end, "Move items from your checked bags that this tab already holds.")
+    gbankButtons.takelike = MakeButton("GBankFrameTakeLikeButton", GuildBankFrame, "Take Like", 75, POS.gbankTakeLike, function() Transfer("takelike") end, "Take every stack from this tab that matches an item in your checked bags.")
+    if GuildBankTab_OnClick then
+        hooksecurefunc("GuildBankTab_OnClick", UpdateGuildSortButton)
+    end
+    GuildBankFrame:HookScript("OnShow", UpdateGuildSortButton)
+    ShowAll(Enabled())
+    UpdateGuildSortButton()
+end
+
+---------------------------------------------------------------------------
+-- Saved variables, events, options, slash
+---------------------------------------------------------------------------
+
+local function InitSaved()
+    if type(SOCD) ~= "table" then SOCD = {} end
+    if SOCD.IsEnabled == nil then SOCD.IsEnabled = true end
+    SOCD.log = nil
+    if type(SOCD.bags) ~= "table" then SOCD.bags = {} end
+    if type(SushiSortAccount) ~= "table" then SushiSortAccount = {} end
+    if type(SushiSortAccount.gbankNoSort) ~= "table" then SushiSortAccount.gbankNoSort = {} end
 end
 
 function SOCD_MainFrame_OnLoad(self)
-    Log("SOCD_MainFrame_OnLoad(self)");
-
-    local fEnable = true;
-    if (SOCD ~= nil and SOCD.IsEnabled ~= nil) then
-        Log("(SOCD ~= nil and SOCD.IsEnabled ~= nil)");
-        fEnable = SOCD.IsEnabled;
-    end
-
-    SOCD = {};
-    Log("SOCD = {};");
-    SOCD.IsEnabled = fEnable;
-    Log("SOCD.IsEnabled = "..tostring(SOCD.IsEnabled));
-
-    L = 
-    {
-	    SOCD_OPTIONSPANEL_CREDITS1 = "Sushi Sort was designed and built by the guildies of <Sushi Regular> on US-Draka.",
-    	SOCD_OPTIONSPANEL_CREDITS2 = "Check out our website at http://www.sushi-regular.com",
-    	SOCD_OPTIONSPANEL_ENABLE = "Enable Sort",
-    	SOCD_OPTIONSPANEL_ENABLE_TIP = "Enable or disable this addon without uninstalling it.",
-    	SOCD_OPTIONSPANEL_TITLE = "Sushi Sort Settings",
-    }
-
-    SOCD_OPTIONSPANEL_TITLE = L["SOCD_OPTIONSPANEL_TITLE"];
-    SOCD_OPTIONSPANEL_ENABLE = L["SOCD_OPTIONSPANEL_ENABLE"];
-    SOCD_OPTIONSPANEL_ENABLE_TIP = L["SOCD_OPTIONSPANEL_ENABLE_TIP"];
-    SOCD_OPTIONSPANEL_CREDITS1 = L["SOCD_OPTIONSPANEL_CREDITS1"];
-    SOCD_OPTIONSPANEL_CREDITS2 = L["SOCD_OPTIONSPANEL_CREDITS2"];
-
-	for i=1, NUM_CONTAINER_FRAMES, 1 do
-        CreateSortCheck("ContainerFrame"..i.."SortCheck", _G["ContainerFrame"..i], 42, -25)
-    end
-
-    CreateSortButton("ContainerFrame1SortButton", _G["ContainerFrame1"], 138, -28, SOCD_BagSortButton);
-
-    frame:SetScript("OnUpdate", function()
-        Log("OnUpdate("..arg1..")");
-    	t = t + arg1;
-        Log("t = "..t);
-    	if t > 0.05 then
-            Log("t > 0.05");
-    		t = 0
-            DoMoves();
-    	end
-    end)
-    frame:Hide();
-
-    DEFAULT_CHAT_FRAME:AddMessage("Sushi Sort 3.3.5 Loaded");
-    DEFAULT_CHAT_FRAME:AddMessage("To access settings use \"/ss\"");
-	self:RegisterEvent("BANKFRAME_OPENED");
-	self:RegisterEvent("GUILDBANKFRAME_OPENED");
-    self:RegisterEvent("VARIABLES_LOADED");
+    scanTip = CreateFrame("GameTooltip", "SushiSortScanTooltip", nil, "GameTooltipTemplate")
+    self:RegisterEvent("ADDON_LOADED")
+    self:RegisterEvent("PLAYER_LOGIN")
+    self:RegisterEvent("BANKFRAME_OPENED")
+    self:RegisterEvent("BANKFRAME_CLOSED")
+    self:RegisterEvent("GUILDBANKFRAME_OPENED")
+    self:RegisterEvent("GUILDBANKFRAME_CLOSED")
+    self:RegisterEvent("GUILDBANKBAGSLOTS_CHANGED")
 end
 
-local function hook_GuildBankTab_OnClick(...)
-    Log("hook_GuildBankTab_OnClick(...)");
-    
-    local tab = GetCurrentGuildBankTab();
-    if (tab > GetNumGuildBankTabs()) then
-        Log("(tab > GetNumGuildBankTabs())");
-        _G["GuildBankFrame"].sortButton:Disable();
-    else
-        Log("else");
-        _G["GuildBankFrame"].sortButton:Enable();
-    end
-end
-
-function SOCD_MainFrame_OnEvent(self, event, ...)
-    Log("SOCD_MainFrame_OnEvent(self, "..event..", ...)");
-	if (event == "BANKFRAME_OPENED") then 
-        Log("(event == BANKFRAME_OPENED)");
-	    if (bankSort == false) then
-            Log("(bankSort == false)");
-	        bankSort = true;
-            CreateSortCheck("BankFrameSortCheck", _G["BankFrame"], 68, -32)
-    	    CreateSortButton("BankFrameSortButton", _G["BankFrame"], 330, -45, SOCD_BankSortButton);
-	    end
-	elseif (event == "GUILDBANKFRAME_OPENED") then 
-        Log("(event == GUILDBANKFRAME_OPENED)");
-	    if (guildSort == false) then
-            Log("(guildSort == false)");
-	        guildSort = true;
-    	    CreateSortButton("GBankFrameSortButton", _G["GuildBankFrame"], 700, -42, SOCD_GuildSortButton);
-
-            hooksecurefunc("GuildBankTab_OnClick", hook_GuildBankTab_OnClick)
+function SOCD_MainFrame_OnEvent(self, event, arg1)
+    if event == "ADDON_LOADED" and arg1 == ADDON then
+        InitSaved()
+        if InterfaceOptions_AddCategory and SOCD_OptionsPanel then
+            InterfaceOptions_AddCategory(SOCD_OptionsPanel)
         end
-    elseif(event == "VARIABLES_LOADED") then
-        Log("(event == VARIABLES_LOADED)");
-        InterfaceOptions_AddCategory(SOCD_OptionsPanel);
-	end
+    elseif event == "PLAYER_LOGIN" then
+        InitSaved()
+        BuildBagUI()
+        BuildBankUI()
+        ShowAll(Enabled())
+        Print("loaded. /ss for options and commands.")
+    elseif event == "BANKFRAME_OPENED" then
+        BuildBankUI()
+        if bankButtons.check then bankButtons.check:SetChecked(IsBagChecked(BANK)) end
+    elseif event == "GUILDBANKFRAME_OPENED" then
+        BuildGuildBankUI()
+        UpdateGuildSortButton()
+    elseif event == "GUILDBANKBAGSLOTS_CHANGED" then
+        UpdateGuildSortButton()
+    elseif event == "BANKFRAME_CLOSED" or event == "GUILDBANKFRAME_CLOSED" then
+        if job and job.name ~= "Sort" then
+            Abort("the bank closed")
+        end
+    end
 end
 
 function SOCD_OptionsPanel_OnOk(self)
-    Log("SOCD_OptionsPanel_OnOk(self)");
-    SOCD.IsEnabled = (SOCD_OptionsPanel_OCDEnabled:GetChecked() ~= nil);
-    if (SOCD.IsEnabled == true) then
-        Log("(SOCD.IsEnabled == true)");
-    	for i=1, NUM_CONTAINER_FRAMES, 1 do
-            Log("i="..i);
-    	    _G["ContainerFrame"..i].sortButton:Show();
-        end
-	    _G["BankFrame"].sortButton:Show();
-	    _G["GuildBankFrame"].sortButton:Show();
-    else
-        Log("else");
-    	for i=1, NUM_CONTAINER_FRAMES, 1 do
-            Log("i="..i);
-    	    _G["ContainerFrame"..i].sortButton:Hide();
-        end
-	    _G["BankFrame"].sortButton:Hide();
-	    _G["GuildBankFrame"].sortButton:Hide();
+    if not SOCD then return end
+    SOCD.IsEnabled = SOCD_OptionsPanel_OCDEnabled:GetChecked() and true or false
+    ShowAll(SOCD.IsEnabled)
+    if not SOCD.IsEnabled and job then
+        Abort("Sushi Sort was turned off")
     end
- end
+end
 
 function SOCD_OptionsPanel_OnCancel(self)
-    Log("SOCD_OptionsPanel_OnCancel(self)");
-    SOCD_OptionsPanel_OCDEnabled:SetChecked(SOCD.IsEnabled);
- end
+    if SOCD then
+        SOCD_OptionsPanel_OCDEnabled:SetChecked(SOCD.IsEnabled)
+    end
+end
 
 function SOCD_OptionsPanel_OnDefault(self)
-    Log("SOCD_OptionsPanel_OnDefault(self)");
-    SOCD.IsEnabled = false;
+    if SOCD then
+        SOCD.IsEnabled = true
+        ShowAll(true)
+    end
     SOCD_OptionsPanel_OnCancel()
- end
+end
 
 function SOCD_OptionsPanel_OnRefresh(self)
-    Log("SOCD_OptionsPanel_OnRefresh(self)");
     SOCD_OptionsPanel_OnCancel()
 end
 
 function SOCD_OptionsPanel_OnLoad(panel)
-    Log("SOCD_OptionsPanel_OnLoad(panel)");
-    panel.name = "Sushi Sort";
-    panel.okay = SOCD_OptionsPanel_OnOk;
-    panel.cancel = SOCD_OptionsPanel_OnCancel;
-    panel.default = SOCD_OptionsPanel_OnDefault;
-    panel.refresh = SOCD_OptionsPanel_OnRefresh;
+    panel.name = "Sushi Sort"
+    panel.okay = SOCD_OptionsPanel_OnOk
+    panel.cancel = SOCD_OptionsPanel_OnCancel
+    panel.default = SOCD_OptionsPanel_OnDefault
+    panel.refresh = SOCD_OptionsPanel_OnRefresh
 end
 
-SLASH_SUSHISORT1 = "/SS";
-SlashCmdList["SUSHISORT"] = SOCD_SlashCommand;
+function SOCD_SlashCommand(msg)
+    local cmd = string.lower(string.match(msg or "", "^%s*(%S*)") or "")
+    if cmd == "sort" then
+        SortBags()
+    elseif cmd == "bank" then
+        SortBank()
+    elseif cmd == "dumpall" or cmd == "dumplike" or cmd == "takelike" then
+        Transfer(cmd)
+    elseif cmd == "stop" then
+        if job then Finish(job.name .. " cancelled.") else Print("nothing is running.") end
+    elseif cmd == "debug" then
+        debugOn = not debugOn
+        Print("debug " .. (debugOn and "on" or "off") .. " (this session only).")
+    elseif cmd == "help" then
+        Print("/ss (options), /ss sort, /ss bank (bank or open guild bank tab), /ss dumpall, /ss dumplike, /ss takelike, /ss stop, /ss debug.")
+    else
+        InterfaceOptionsFrame_OpenToCategory("Sushi Sort")
+    end
+end
 
+SLASH_SUSHISORT1 = "/ss"
+SlashCmdList["SUSHISORT"] = SOCD_SlashCommand
+
+-- Exposed for the workspace tests only; nothing in game reads it.
+SushiSort_Test = { SortNext = SortNext, TransferNext = TransferNext, MakeKey = MakeKey, KeyLess = KeyLess, Tick = Tick, Start = Start, Transfer = Transfer, SortBags = SortBags, SortBank = SortBank, GroupsOf = GroupsOf, InventoryBags = InventoryBags, BankBags = BankBags, InitSaved = InitSaved, IsTabSortLocked = IsTabSortLocked, SetTabSortLocked = SetTabSortLocked, OnGuildSortClick = OnGuildSortClick, BuildGuildBankUI = BuildGuildBankUI, BuildBagUI = BuildBagUI, BuildBankUI = BuildBankUI, GetJob = function() return job end, Runner = runner }
