@@ -9,8 +9,11 @@ local NUM_BANK_BAGS = NUM_BANKBAGSLOTS or 7
 local GBANK_SLOTS = MAX_GUILDBANK_SLOTS_PER_TAB or 98
 local RECIPE = "Recipe"
 
-local BAG_DELAY = 0.1
-local GBANK_DELAY = 0.6
+local BAG_DELAY = 0
+local GBANK_DELAY = 0.3
+local BAG_BATCH = 8
+local GBANK_BATCH = 1
+local SETTLE = 0.5
 local LOCK_TIMEOUT = 8
 local CURSOR_TIMEOUT = 10
 local INFO_TIMEOUT = 3
@@ -323,51 +326,62 @@ end
 -- Jobs. Each job's Next(job) reads the live slots and returns the next action ({ src, dst, count }), "wait", or nil when finished. Nothing is planned ahead, so loot, a player's own clicks, or a slow server never leave the job working from a stale plan.
 ---------------------------------------------------------------------------
 
-local function SortNext(j)
-    local all = {}
-    local snaps = {}
-    for g, group in ipairs(j.groups) do
-        snaps[g] = Snapshot(group)
-        if snaps[g].uncached then all.uncached = true end
+-- Planners work on a snapshot (a copy of the slots' contents) and return one move by snapshot index; Simulate applies that move to the snapshot the way the server would (AzerothCore's swap and merge rules), so the next move can be planned without waiting for the server.
+
+local function ClearEntry(e)
+    e.id, e.count, e.info, e.key = nil, 0, nil, nil
+end
+
+local function Simulate(snapA, ai, snapB, bi, n)
+    local a, b = snapA[ai], snapB[bi]
+    if n and b.id == a.id then
+        b.count = b.count + n
+        a.count = a.count - n
+        if a.count <= 0 then ClearEntry(a) end
+    elseif n and not b.id then
+        b.id, b.count, b.info = a.id, n, a.info
+        a.count = a.count - n
+        if a.count <= 0 then ClearEntry(a) end
+    else
+        a.id, b.id = b.id, a.id
+        a.count, b.count = b.count, a.count
+        a.info, b.info = b.info, a.info
+        a.key, b.key = nil, nil
     end
-    if all.uncached and j.age < INFO_TIMEOUT then
-        return "wait"
+end
+
+-- Next move inside one sort group: merge two partial stacks of the same item (the last onto the first), else put the right item into the first out-of-order slot. Two stacks of the same item are never swapped with each other.
+local function PlanSort(snap)
+    local partials = {}
+    for i, e in ipairs(snap) do
+        if e.id and e.info and e.info.maxStack > 1 and e.count < e.info.maxStack then
+            partials[e.id] = partials[e.id] or {}
+            table.insert(partials[e.id], i)
+        end
     end
-    for _, snap in ipairs(snaps) do
-        -- Merge: two partial stacks of the same item, the last onto the first.
-        local partials = {}
-        for i, e in ipairs(snap) do
-            if e.id and e.info and e.info.maxStack > 1 and e.count < e.info.maxStack then
-                partials[e.id] = partials[e.id] or {}
-                table.insert(partials[e.id], i)
-            end
+    for i, e in ipairs(snap) do
+        local p = e.id and partials[e.id]
+        if p and #p >= 2 and p[1] == i then
+            local di, si = p[1], p[#p]
+            local dst, src = snap[di], snap[si]
+            local n = math.min(src.count, dst.info.maxStack - dst.count)
+            return { si = si, di = di, n = n, count = (n < src.count) and n or nil, what = "merge" }
         end
-        for i, e in ipairs(snap) do
-            local p = e.id and partials[e.id]
-            if p and #p >= 2 and p[1] == i then
-                local dst, src = snap[p[1]], snap[p[#p]]
-                local n = math.min(src.count, dst.info.maxStack - dst.count)
-                return { src = src.slot, dst = dst.slot, count = (n < src.count) and n or nil, what = "merge" }
-            end
+    end
+    local keys = {}
+    for _, e in ipairs(snap) do
+        if e.id then
+            e.key = e.key or MakeKey(e.id, e.info)
+            table.insert(keys, e.key)
         end
-        -- Order: the sorted keys of what is there now, then empty slots. Two stacks of the same item have equal keys, so they are never swapped with each other.
-        local keys = {}
-        for _, e in ipairs(snap) do
-            if e.id then
-                e.key = MakeKey(e.id, e.info)
-                table.insert(keys, e.key)
-            end
-        end
-        table.sort(keys, KeyLess)
-        for i, e in ipairs(snap) do
-            local want = keys[i]
-            local haveId = e.id
-            local wantId = want and want.id
-            if haveId ~= wantId then
-                for k = i + 1, #snap do
-                    if snap[k].id == wantId then
-                        return { src = snap[k].slot, dst = e.slot, what = "sort" }
-                    end
+    end
+    table.sort(keys, KeyLess)
+    for i, e in ipairs(snap) do
+        local wantId = keys[i] and keys[i].id
+        if e.id ~= wantId then
+            for k = i + 1, #snap do
+                if snap[k].id == wantId then
+                    return { si = k, di = i, what = "sort" }
                 end
             end
         end
@@ -375,7 +389,58 @@ local function SortNext(j)
     return nil
 end
 
--- Moves items from src slots to dst slots. A matching partial stack in dst is topped off first, then the first empty dst slot that accepts the item.
+-- Returns a batch of moves on different slots, planned ahead from one read of the slots, or "wait", or nil when finished.
+local function SortNext(j)
+    local snaps, uncached = {}, false
+    for g, group in ipairs(j.groups) do
+        snaps[g] = Snapshot(group)
+        if snaps[g].uncached then uncached = true end
+    end
+    if uncached and j.age < INFO_TIMEOUT then
+        return "wait"
+    end
+    local actions = {}
+    for _, snap in ipairs(snaps) do
+        local used = {}
+        while #actions < j.batch do
+            local a = PlanSort(snap)
+            if not a or used[a.si] or used[a.di] then break end
+            used[a.si], used[a.di] = true, true
+            table.insert(actions, { src = snap[a.si].slot, dst = snap[a.di].slot, count = a.count, what = a.what })
+            Simulate(snap, a.si, snap, a.di, a.n)
+        end
+    end
+    if #actions == 0 then return nil end
+    return actions
+end
+
+-- Next transfer: a matching partial stack in dst is topped off first, then the first empty dst slot that accepts the item.
+local function PlanTransfer(j, src, dst)
+    for si, e in ipairs(src) do
+        local key = SlotName(e.slot)
+        if e.id and not j.skip[key] and (not j.filter or j.filter[e.id]) then
+            if j.toGuildBank and GuildBankRefuses(e.slot) then
+                j.skip[key] = true
+            else
+                local maxStack = e.info and e.info.maxStack or 1
+                for di, d in ipairs(dst) do
+                    if d.id == e.id and d.count < maxStack then
+                        local n = math.min(e.count, maxStack - d.count)
+                        return { si = si, di = di, n = n, count = (n < e.count) and n or nil, what = "top off" }
+                    end
+                end
+                for di, d in ipairs(dst) do
+                    if not d.id and CanPut(e.id, e.info, d.slot) then
+                        return { si = si, di = di, what = "move" }
+                    end
+                end
+                j.full = true
+            end
+        end
+    end
+    return nil
+end
+
 local function TransferNext(j)
     local src = Snapshot(j.src)
     local dst = Snapshot(j.dst)
@@ -387,30 +452,16 @@ local function TransferNext(j)
         return nil
     end
     j.full = false
-    for _, e in ipairs(src) do
-        local key = SlotName(e.slot)
-        if e.id and not j.skip[key] and (not j.filter or j.filter[e.id]) then
-            if j.toGuildBank and GuildBankRefuses(e.slot) then
-                j.skip[key] = true
-                j.refused = (j.refused or 0) + 1
-            else
-                local maxStack = e.info and e.info.maxStack or 1
-                for _, d in ipairs(dst) do
-                    if d.id == e.id and d.count < maxStack then
-                        local n = math.min(e.count, maxStack - d.count)
-                        return { src = e.slot, dst = d.slot, count = (n < e.count) and n or nil, what = "top off" }
-                    end
-                end
-                for _, d in ipairs(dst) do
-                    if not d.id and CanPut(e.id, e.info, d.slot) then
-                        return { src = e.slot, dst = d.slot, what = "move" }
-                    end
-                end
-                j.full = true
-            end
-        end
+    local actions, usedS, usedD = {}, {}, {}
+    while #actions < j.batch do
+        local a = PlanTransfer(j, src, dst)
+        if not a or usedS[a.si] or usedD[a.di] then break end
+        usedS[a.si], usedD[a.di] = true, true
+        table.insert(actions, { src = src[a.si].slot, dst = dst[a.di].slot, count = a.count, what = a.what })
+        Simulate(src, a.si, dst, a.di, a.n)
     end
-    return nil
+    if #actions == 0 then return nil end
+    return actions
 end
 
 local function IDSet(slots)
@@ -426,10 +477,14 @@ end
 -- Runner
 ---------------------------------------------------------------------------
 
-local function Fingerprint(a)
-    local sid, sc = SlotRead(a.src)
-    local did, dc = SlotRead(a.dst)
-    return SlotName(a.src) .. "=" .. tostring(sid) .. "x" .. sc .. ">" .. SlotName(a.dst) .. "=" .. tostring(did) .. "x" .. dc
+local function Fingerprint(actions)
+    local parts = {}
+    for _, a in ipairs(actions) do
+        local sid, sc = SlotRead(a.src)
+        local did, dc = SlotRead(a.dst)
+        table.insert(parts, SlotName(a.src) .. "=" .. tostring(sid) .. "x" .. sc .. ">" .. SlotName(a.dst) .. "=" .. tostring(did) .. "x" .. dc)
+    end
+    return table.concat(parts, ";")
 end
 
 local function Finish(msg)
@@ -498,6 +553,7 @@ local function Execute(a)
     return not left
 end
 
+-- Each tick: wait out the minimum step time, a player holding the cursor, and locked slots; then make sure the last batch landed (its slots changed, or they locked and unlocked) before planning the next one from a fresh read of the slots.
 local function Tick(self, elapsed)
     if not job then
         self:Hide()
@@ -519,7 +575,9 @@ local function Tick(self, elapsed)
     end
     job.cursorTime = 0
 
+    local p = job.pending
     if AnyLocked(job.slots) then
+        if p then p.sawLock = true end
         job.lockTime = job.lockTime + elapsed
         if job.lockTime > LOCK_TIMEOUT then
             Abort("items stayed locked, the server did not answer")
@@ -528,35 +586,43 @@ local function Tick(self, elapsed)
     end
     job.lockTime = 0
 
-    local a = job.Next(job)
-    if a == nil then
+    if p then
+        p.t = p.t + elapsed
+        if Fingerprint(p.actions) ~= p.fp then
+            job.fails = 0
+        elseif not p.sawLock and p.t < SETTLE then
+            return
+        else
+            job.fails = job.fails + 1
+            if job.fails >= MAX_FAILS then
+                job.fails = 0
+                if job.kind == "sort" then
+                    job.pending = nil
+                    Abort("the game refused a move at " .. SlotName(p.actions[1].dst))
+                    return
+                end
+                job.skip[SlotName(p.actions[1].src)] = true
+            end
+        end
+        job.pending = nil
+    end
+
+    local actions = job.Next(job)
+    if actions == nil then
         Finish(DoneMessage(job))
         return
-    elseif a == "wait" then
+    elseif actions == "wait" then
         return
     end
 
-    local fp = Fingerprint(a)
-    if fp == job.lastFp then
-        job.fails = job.fails + 1
-    else
-        job.fails = 0
-    end
-    if job.fails >= MAX_FAILS then
-        if job.kind == "sort" then
-            Abort("the game refused a move at " .. SlotName(a.dst))
-            return
+    local fp = Fingerprint(actions)
+    for _, a in ipairs(actions) do
+        Debug(a.what .. " " .. SlotName(a.src) .. " > " .. SlotName(a.dst) .. (a.count and (" count " .. a.count) or ""))
+        if Execute(a) then
+            job.moves = job.moves + 1
         end
-        job.skip[SlotName(a.src)] = true
-        job.fails = 0
-        job.lastFp = nil
-        return
     end
-    job.lastFp = fp
-    Debug(a.what .. " " .. fp .. (a.count and (" count " .. a.count) or ""))
-    if Execute(a) then
-        job.moves = job.moves + 1
-    end
+    job.pending = { actions = actions, fp = fp, t = 0, sawLock = false }
     job.wait = job.delay
 end
 
@@ -569,6 +635,8 @@ local function Start(j)
     end
     j.age, j.wait, j.moves, j.fails = 0, 0, 0, 0
     j.cursorTime, j.lockTime = 0, 0
+    j.pending = nil
+    j.batch = j.batch or 1
     j.skip = j.skip or {}
     j.slots = j.slots or {}
     job = j
@@ -608,14 +676,14 @@ end
 local function SortBags()
     if not Enabled() then return end
     local groups = GroupsOf(InventoryBags())
-    Start({ name = "Sort", kind = "sort", groups = groups, slots = AllSlots(groups), Next = SortNext, delay = BAG_DELAY })
+    Start({ name = "Sort", kind = "sort", groups = groups, slots = AllSlots(groups), Next = SortNext, delay = BAG_DELAY, batch = BAG_BATCH })
 end
 
 local function SortBank()
     if not Enabled() then return end
     if BankOpen() then
         local groups = GroupsOf(BankBags())
-        Start({ name = "Bank sort", kind = "sort", groups = groups, slots = AllSlots(groups), Next = SortNext, delay = BAG_DELAY })
+        Start({ name = "Bank sort", kind = "sort", groups = groups, slots = AllSlots(groups), Next = SortNext, delay = BAG_DELAY, batch = BAG_BATCH })
     elseif GuildBankOpen() then
         local tab = CurrentTab()
         if not tab then
@@ -627,7 +695,7 @@ local function SortBank()
             return
         end
         local slots = TabSlots(tab)
-        Start({ name = "Guild bank sort", kind = "sort", groups = { slots }, slots = slots, Next = SortNext, delay = GBANK_DELAY })
+        Start({ name = "Guild bank sort", kind = "sort", groups = { slots }, slots = slots, Next = SortNext, delay = GBANK_DELAY, batch = GBANK_BATCH })
     else
         Print("open the bank or the guild bank first.")
     end
@@ -649,6 +717,7 @@ local function Transfer(mode)
     if BankOpen() then
         other = SlotsOf(BankBags())
         j.delay = BAG_DELAY
+        j.batch = BAG_BATCH
         label = "bank"
     elseif GuildBankOpen() then
         local tab = CurrentTab()
@@ -658,6 +727,7 @@ local function Transfer(mode)
         end
         other = TabSlots(tab)
         j.delay = GBANK_DELAY
+        j.batch = GBANK_BATCH
         toGuildBank = true
         label = "guild bank"
         local _, _, _, canDeposit = GetGuildBankTabInfo(tab)
