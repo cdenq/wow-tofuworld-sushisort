@@ -1,4 +1,4 @@
--- Sushi Sort, Tofu Worldview edition. Bag, bank, and guild bank sorting with stack merging, plus Dump All, Dump Like, and Take Like for the bank and the open guild bank tab.
+-- Sushi Sort, Tofu Worldview edition. Bag, bank, and guild bank sorting with stack merging, plus Dump All (on the backpack while a bank is open), Dump Like, and Take Like for the bank and the open guild bank tab.
 -- Original addon by the guildies of <Sushi Regular> on US-Draka (3.3.5.0, 2010). The move engine was rewritten: every step re-reads the live slots, waits for locks to clear, never leaves an item on the cursor, and stops with a reason instead of hanging.
 
 local ADDON = "SushiSort"
@@ -18,18 +18,19 @@ local LOCK_TIMEOUT = 8
 local CURSOR_TIMEOUT = 10
 local INFO_TIMEOUT = 3
 local MAX_FAILS = 3
+local TOGGLE_TIMEOUT = 3
+local LOCK_MARK = "[nosort]"
 
 -- Button positions, relative to each frame's top left. Adjust here if a button overlaps the Blizzard frame.
 local POS = {
     bagCheck = { 42, -25 },
     bagSort = { 138, -28 },
+    bagDumpAll = { 74, -28 },
     bankCheck = { 68, -32 },
     bankSort = { 330, -45 },
-    bankDumpAll = { 90, -45 },
     bankDumpLike = { 170, -45 },
     bankTakeLike = { 250, -45 },
     gbankSort = { 700, -42 },
-    gbankDumpAll = { 460, -42 },
     gbankDumpLike = { 540, -42 },
     gbankTakeLike = { 620, -42 },
 }
@@ -49,6 +50,13 @@ local uiBuilt = false
 local bankBuilt = false
 local gbankBuilt = false
 local bagSortButton = nil
+local bagDumpButton = nil
+local bankIsOpen = false
+local gbankIsOpen = false
+local tabTextKnown = {}
+local pendingSortTab = nil
+local pendingToggle = nil
+local UpdateBagDumpButton
 local bankButtons = {}
 local gbankButtons = {}
 
@@ -75,20 +83,37 @@ local function SetBagChecked(bag, on)
     SOCD.bags[bag] = on and true or false
 end
 
--- Guild bank sort locks are account-wide, keyed by guild name and tab, so every character in the guild sees the same locks.
-local function GuildKey(tab)
-    local guild = GetGuildInfo("player") or "?"
-    return guild .. "#" .. tostring(tab)
+-- Guild bank sort locks live in the tab's Info text on the server: a tab whose text contains LOCK_MARK is not sorted by anyone's Sushi Sort. The server saves the text and sends every change to every online guild member.
+local function TabText(tab)
+    return (GetGuildBankText and GetGuildBankText(tab)) or ""
 end
 
 local function IsTabSortLocked(tab)
-    return SushiSortAccount ~= nil and SushiSortAccount.gbankNoSort ~= nil and SushiSortAccount.gbankNoSort[GuildKey(tab)] == true
+    return string.find(string.lower(TabText(tab)), LOCK_MARK, 1, true) ~= nil
 end
 
-local function SetTabSortLocked(tab, on)
-    SushiSortAccount = SushiSortAccount or {}
-    SushiSortAccount.gbankNoSort = SushiSortAccount.gbankNoSort or {}
-    SushiSortAccount.gbankNoSort[GuildKey(tab)] = on and true or nil
+local function RequestTabText(tab)
+    if tab and QueryGuildBankText then
+        QueryGuildBankText(tab)
+    end
+end
+
+local function StripMark(text)
+    while true do
+        local s, e = string.find(string.lower(text), LOCK_MARK, 1, true)
+        if not s then return text end
+        if string.sub(text, e + 1, e + 1) == " " then e = e + 1 end
+        text = string.sub(text, 1, s - 1) .. string.sub(text, e + 1)
+    end
+end
+
+-- The mark goes first, so the server's length limit can only cut the end of the old text, never the mark.
+local function WithMark(text, on)
+    text = StripMark(text or "")
+    if on then
+        return text ~= "" and (LOCK_MARK .. " " .. text) or LOCK_MARK
+    end
+    return text
 end
 
 ---------------------------------------------------------------------------
@@ -690,6 +715,12 @@ local function SortBank()
             Print("open a guild bank tab first.")
             return
         end
+        if not tabTextKnown[tab] then
+            pendingSortTab = tab
+            RequestTabText(tab)
+            Debug("reading tab " .. tab .. "'s info text before sorting")
+            return
+        end
         if IsTabSortLocked(tab) then
             Debug("tab " .. tab .. " is locked against sorting")
             return
@@ -764,6 +795,14 @@ end
 -- UI
 ---------------------------------------------------------------------------
 
+-- Dump All sits on the backpack frame and shows only while the bank or the guild bank is open.
+UpdateBagDumpButton = function()
+    local b = bagDumpButton
+    if not b then return end
+    local p = b:GetParent()
+    if Enabled() and (bankIsOpen or gbankIsOpen) and p and p:IsShown() and p:GetID() == 0 then b:Show() else b:Hide() end
+end
+
 local function UpdateGuildSortButton()
     local b = gbankButtons.sort
     if not b then return end
@@ -827,6 +866,7 @@ local function ShowAll(on)
     for _, b in pairs(gbankButtons) do
         if on then b:Show() else b:Hide() end
     end
+    UpdateBagDumpButton()
 end
 
 -- Container frames are handed out in the order bags are opened, so each frame's checkbox follows the bag it shows now (frame:GetID()).
@@ -848,6 +888,16 @@ local function OnContainerGenerated(frame, size, id)
             bagSortButton:Hide()
         end
     end
+    if bagDumpButton then
+        if id == 0 then
+            bagDumpButton:SetParent(frame)
+            bagDumpButton:ClearAllPoints()
+            bagDumpButton:SetPoint("TOPLEFT", frame, "TOPLEFT", POS.bagDumpAll[1], POS.bagDumpAll[2])
+            UpdateBagDumpButton()
+        elseif bagDumpButton:GetParent() == frame then
+            bagDumpButton:Hide()
+        end
+    end
 end
 
 local function BuildBagUI()
@@ -862,6 +912,8 @@ local function BuildBagUI()
     end
     bagSortButton = MakeButton("ContainerFrame1SortButton", ContainerFrame1, "Sort", 45, POS.bagSort, function() SortBags() end, "Sort and stack the checked bags.")
     bagSortButton:Hide()
+    bagDumpButton = MakeButton("ContainerFrame1DumpAllButton", ContainerFrame1, "Dump All", 62, POS.bagDumpAll, function() Transfer("dumpall") end, "Move everything from your checked bags into the open bank (its checked slots and bags) or the open guild bank tab.")
+    bagDumpButton:Hide()
     if ContainerFrame_GenerateFrame then
         hooksecurefunc("ContainerFrame_GenerateFrame", OnContainerGenerated)
     end
@@ -878,23 +930,65 @@ local function BuildBankUI()
     bankBuilt = true
     bankButtons.check = MakeCheck("BankFrameSortCheck", BankFrame, POS.bankCheck, BANK)
     bankButtons.sort = MakeButton("BankFrameSortButton", BankFrame, "Sort", 45, POS.bankSort, function() SortBank() end, "Sort and stack the checked bank slots and bank bags.")
-    bankButtons.dumpall = MakeButton("BankFrameDumpAllButton", BankFrame, "Dump All", 75, POS.bankDumpAll, function() Transfer("dumpall") end, "Move everything from your checked bags into the checked bank slots and bank bags.")
     bankButtons.dumplike = MakeButton("BankFrameDumpLikeButton", BankFrame, "Dump Like", 75, POS.bankDumpLike, function() Transfer("dumplike") end, "Move items from your checked bags that the bank already holds.")
     bankButtons.takelike = MakeButton("BankFrameTakeLikeButton", BankFrame, "Take Like", 75, POS.bankTakeLike, function() Transfer("takelike") end, "Take every stack from the bank that matches an item in your checked bags.")
     ShowAll(Enabled())
 end
 
+local toggleTimer = CreateFrame("Frame")
+toggleTimer:Hide()
+toggleTimer:SetScript("OnUpdate", function(self, elapsed)
+    if not pendingToggle then
+        self:Hide()
+        return
+    end
+    pendingToggle.t = pendingToggle.t + (elapsed or 0)
+    if pendingToggle.t >= TOGGLE_TIMEOUT then
+        Print("the server did not take the change to guild bank tab " .. pendingToggle.tab .. "'s info text, so its sort lock did not change.")
+        pendingToggle = nil
+        self:Hide()
+    end
+end)
+
+local function OnTabTextChanged(tab)
+    if tab then tabTextKnown[tab] = true end
+    UpdateGuildSortButton()
+    if pendingToggle and tabTextKnown[pendingToggle.tab] and IsTabSortLocked(pendingToggle.tab) == pendingToggle.on then
+        Print("guild bank tab " .. pendingToggle.tab .. (pendingToggle.on and " is locked: nobody's Sushi Sort will sort it (right-click Sort to unlock)." or " is unlocked and can be sorted again."))
+        pendingToggle = nil
+        toggleTimer:Hide()
+    end
+    if pendingSortTab and tabTextKnown[pendingSortTab] then
+        local t = pendingSortTab
+        pendingSortTab = nil
+        if t == CurrentTab() and GuildBankOpen() then
+            SortBank()
+        end
+    end
+end
+
+local function OnGuildTabShown()
+    local tab = CurrentTab()
+    UpdateGuildSortButton()
+    RequestTabText(tab)
+end
+
 local function OnGuildSortClick(self, button)
     local tab = CurrentTab()
     if button == "RightButton" then
-        if not tab then return end
+        if not tab or not SetGuildBankText then return end
+        if not tabTextKnown[tab] then
+            RequestTabText(tab)
+            Print("reading this tab's lock from the server; right-click Sort again in a moment.")
+            return
+        end
         local on = not IsTabSortLocked(tab)
-        SetTabSortLocked(tab, on)
-        UpdateGuildSortButton()
-        Print("guild bank tab " .. tab .. (on and " will not be sorted (right-click Sort to allow it again)." or " can be sorted again."))
+        SetGuildBankText(tab, WithMark(TabText(tab), on))
+        pendingToggle = { tab = tab, on = on, t = 0 }
+        toggleTimer:Show()
         return
     end
-    if tab and IsTabSortLocked(tab) then
+    if tab and tabTextKnown[tab] and IsTabSortLocked(tab) then
         return
     end
     SortBank()
@@ -903,17 +997,16 @@ end
 local function BuildGuildBankUI()
     if gbankBuilt or not GuildBankFrame then return end
     gbankBuilt = true
-    gbankButtons.sort = MakeButton("GBankFrameSortButton", GuildBankFrame, "Sort", 45, POS.gbankSort, OnGuildSortClick, "Left-click: sort and stack this tab.\nRight-click: turn sorting off or on for this tab (grey means off).")
+    gbankButtons.sort = MakeButton("GBankFrameSortButton", GuildBankFrame, "Sort", 45, POS.gbankSort, OnGuildSortClick, "Left-click: sort and stack this tab.\nRight-click: lock or unlock sorting of this tab for the whole guild (grey means locked). The lock is the [nosort] tag at the start of the tab's Info text.")
     gbankButtons.sort:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-    gbankButtons.dumpall = MakeButton("GBankFrameDumpAllButton", GuildBankFrame, "Dump All", 75, POS.gbankDumpAll, function() Transfer("dumpall") end, "Move everything the guild bank accepts from your checked bags into this tab.")
     gbankButtons.dumplike = MakeButton("GBankFrameDumpLikeButton", GuildBankFrame, "Dump Like", 75, POS.gbankDumpLike, function() Transfer("dumplike") end, "Move items from your checked bags that this tab already holds.")
     gbankButtons.takelike = MakeButton("GBankFrameTakeLikeButton", GuildBankFrame, "Take Like", 75, POS.gbankTakeLike, function() Transfer("takelike") end, "Take every stack from this tab that matches an item in your checked bags.")
     if GuildBankTab_OnClick then
-        hooksecurefunc("GuildBankTab_OnClick", UpdateGuildSortButton)
+        hooksecurefunc("GuildBankTab_OnClick", OnGuildTabShown)
     end
-    GuildBankFrame:HookScript("OnShow", UpdateGuildSortButton)
+    GuildBankFrame:HookScript("OnShow", OnGuildTabShown)
     ShowAll(Enabled())
-    UpdateGuildSortButton()
+    OnGuildTabShown()
 end
 
 ---------------------------------------------------------------------------
@@ -925,8 +1018,6 @@ local function InitSaved()
     if SOCD.IsEnabled == nil then SOCD.IsEnabled = true end
     SOCD.log = nil
     if type(SOCD.bags) ~= "table" then SOCD.bags = {} end
-    if type(SushiSortAccount) ~= "table" then SushiSortAccount = {} end
-    if type(SushiSortAccount.gbankNoSort) ~= "table" then SushiSortAccount.gbankNoSort = {} end
 end
 
 function SOCD_MainFrame_OnLoad(self)
@@ -938,6 +1029,7 @@ function SOCD_MainFrame_OnLoad(self)
     self:RegisterEvent("GUILDBANKFRAME_OPENED")
     self:RegisterEvent("GUILDBANKFRAME_CLOSED")
     self:RegisterEvent("GUILDBANKBAGSLOTS_CHANGED")
+    self:RegisterEvent("GUILDBANK_UPDATE_TEXT")
 end
 
 function SOCD_MainFrame_OnEvent(self, event, arg1)
@@ -953,14 +1045,24 @@ function SOCD_MainFrame_OnEvent(self, event, arg1)
         ShowAll(Enabled())
         Print("loaded. /ss for options and commands.")
     elseif event == "BANKFRAME_OPENED" then
+        bankIsOpen = true
         BuildBankUI()
         if bankButtons.check then bankButtons.check:SetChecked(IsBagChecked(BANK)) end
+        UpdateBagDumpButton()
     elseif event == "GUILDBANKFRAME_OPENED" then
+        gbankIsOpen = true
+        tabTextKnown = {}
+        pendingSortTab = nil
         BuildGuildBankUI()
-        UpdateGuildSortButton()
+        OnGuildTabShown()
+        UpdateBagDumpButton()
     elseif event == "GUILDBANKBAGSLOTS_CHANGED" then
         UpdateGuildSortButton()
+    elseif event == "GUILDBANK_UPDATE_TEXT" then
+        OnTabTextChanged(tonumber(arg1) or CurrentTab())
     elseif event == "BANKFRAME_CLOSED" or event == "GUILDBANKFRAME_CLOSED" then
+        if event == "BANKFRAME_CLOSED" then bankIsOpen = false else gbankIsOpen = false; pendingSortTab = nil end
+        UpdateBagDumpButton()
         if job and job.name ~= "Sort" then
             Abort("the bank closed")
         end
@@ -1026,4 +1128,4 @@ SLASH_SUSHISORT1 = "/ss"
 SlashCmdList["SUSHISORT"] = SOCD_SlashCommand
 
 -- Exposed for the workspace tests only; nothing in game reads it.
-SushiSort_Test = { SortNext = SortNext, TransferNext = TransferNext, MakeKey = MakeKey, KeyLess = KeyLess, Tick = Tick, Start = Start, Transfer = Transfer, SortBags = SortBags, SortBank = SortBank, GroupsOf = GroupsOf, InventoryBags = InventoryBags, BankBags = BankBags, InitSaved = InitSaved, IsTabSortLocked = IsTabSortLocked, SetTabSortLocked = SetTabSortLocked, OnGuildSortClick = OnGuildSortClick, BuildGuildBankUI = BuildGuildBankUI, BuildBagUI = BuildBagUI, BuildBankUI = BuildBankUI, GetJob = function() return job end, Runner = runner }
+SushiSort_Test = { SortNext = SortNext, TransferNext = TransferNext, MakeKey = MakeKey, KeyLess = KeyLess, Tick = Tick, Start = Start, Transfer = Transfer, SortBags = SortBags, SortBank = SortBank, GroupsOf = GroupsOf, InventoryBags = InventoryBags, BankBags = BankBags, InitSaved = InitSaved, IsTabSortLocked = IsTabSortLocked, WithMark = WithMark, OnGuildSortClick = OnGuildSortClick, BuildGuildBankUI = BuildGuildBankUI, BuildBagUI = BuildBagUI, BuildBankUI = BuildBankUI, GetJob = function() return job end, Runner = runner, ToggleTimer = toggleTimer, OnGuildTabShown = OnGuildTabShown }

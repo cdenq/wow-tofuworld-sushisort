@@ -1,9 +1,8 @@
 ## Interface: 30300
 ## Title: Sushi Sort
-## Notes: Bag, bank, and guild bank sorting with stacking, plus Dump All, Dump Like, and Take Like. Options and commands: "/ss".
+## Notes: Bag, bank, and guild bank sorting with stacking, plus Dump All (backpack), Dump Like, and Take Like. Options and commands: "/ss".
 ## SavedVariablesPerCharacter: SOCD
-## SavedVariables: SushiSortAccount
-## Version: 3.3.5.0-tofu1
+## Version: 3.3.5.0-tofu2
 ## Author: Sushi Regular (original); Tofu Worldview
 ## X-Tofu-Source: https://github.com/cdenq/wow-tofuworld-sushisort
 SushiSort.lua
