@@ -9,10 +9,12 @@ local NUM_BANK_BAGS = NUM_BANKBAGSLOTS or 7
 local GBANK_SLOTS = MAX_GUILDBANK_SLOTS_PER_TAB or 98
 local RECIPE = "Recipe"
 
+-- Moves sent per round trip: sorts plan chains of moves, so they send up to 8 at once; Dump and Take moves never depend on each other, so they send every move whose slots are free. Neither waits a fixed time between steps, at the bank or the guild bank.
 local BAG_DELAY = 0
-local GBANK_DELAY = 0.3
+local GBANK_DELAY = 0
 local BAG_BATCH = 8
-local GBANK_BATCH = 1
+local GBANK_BATCH = 8
+local XFER_BATCH = 200
 local SETTLE = 0.5
 local LOCK_TIMEOUT = 8
 local CURSOR_TIMEOUT = 10
@@ -348,7 +350,7 @@ local function Snapshot(slots)
 end
 
 ---------------------------------------------------------------------------
--- Jobs. Each job's Next(job) reads the live slots and returns the next action ({ src, dst, count }), "wait", or nil when finished. Nothing is planned ahead, so loot, a player's own clicks, or a slow server never leave the job working from a stale plan.
+-- Jobs. Each job's Next(job) reads the live slots and returns a batch of actions ({ src, dst, count }) planned from that one read, "wait", or nil when finished. The next batch is planned from a fresh read only after this one has landed, so loot, a player's own clicks, or a slow server never leave the job working from a stale plan.
 ---------------------------------------------------------------------------
 
 -- Planners work on a snapshot (a copy of the slots' contents) and return one move by snapshot index; Simulate applies that move to the snapshot the way the server would (AzerothCore's swap and merge rules), so the next move can be planned without waiting for the server.
@@ -439,27 +441,45 @@ local function SortNext(j)
     return actions
 end
 
--- Next transfer: a matching partial stack in dst is topped off first, then the first empty dst slot that accepts the item.
-local function PlanTransfer(j, src, dst)
+-- Next transfer: a matching partial stack in dst is topped off first, then the first empty dst slot that accepts the item. Slots already used by this batch are left for the next one; a stack whose partial stack in dst is busy waits for it instead of taking an empty slot, so stacks still merge.
+local function PlanTransfer(j, src, dst, usedS, usedD)
     for si, e in ipairs(src) do
         local key = SlotName(e.slot)
-        if e.id and not j.skip[key] and (not j.filter or j.filter[e.id]) then
+        if e.id and not usedS[si] and not j.skip[key] and (not j.filter or j.filter[e.id]) then
             if j.toGuildBank and GuildBankRefuses(e.slot) then
                 j.skip[key] = true
             else
                 local maxStack = e.info and e.info.maxStack or 1
+                local busyPartial = false
+                local target
                 for di, d in ipairs(dst) do
                     if d.id == e.id and d.count < maxStack then
-                        local n = math.min(e.count, maxStack - d.count)
-                        return { si = si, di = di, n = n, count = (n < e.count) and n or nil, what = "top off" }
+                        if usedD[di] then
+                            busyPartial = true
+                        else
+                            local n = math.min(e.count, maxStack - d.count)
+                            target = { si = si, di = di, n = n, count = (n < e.count) and n or nil, what = "top off" }
+                            break
+                        end
                     end
                 end
-                for di, d in ipairs(dst) do
-                    if not d.id and CanPut(e.id, e.info, d.slot) then
-                        return { si = si, di = di, what = "move" }
+                if not target and not busyPartial then
+                    local blocked = false
+                    for di, d in ipairs(dst) do
+                        if not d.id and CanPut(e.id, e.info, d.slot) then
+                            if usedD[di] then
+                                blocked = true
+                            else
+                                target = { si = si, di = di, what = "move" }
+                                break
+                            end
+                        end
+                    end
+                    if not target and not blocked then
+                        j.full = true
                     end
                 end
-                j.full = true
+                if target then return target end
             end
         end
     end
@@ -476,11 +496,16 @@ local function TransferNext(j)
         j.stopReason = "no guild bank withdrawals left today"
         return nil
     end
+    local cap = j.batch
+    if j.withdrawsLeft then
+        local left = j.withdrawsLeft()
+        if left and left > 0 and left < cap then cap = left end
+    end
     j.full = false
     local actions, usedS, usedD = {}, {}, {}
-    while #actions < j.batch do
-        local a = PlanTransfer(j, src, dst)
-        if not a or usedS[a.si] or usedD[a.di] then break end
+    while #actions < cap do
+        local a = PlanTransfer(j, src, dst, usedS, usedD)
+        if not a then break end
         usedS[a.si], usedD[a.di] = true, true
         table.insert(actions, { src = src[a.si].slot, dst = dst[a.di].slot, count = a.count, what = a.what })
         Simulate(src, a.si, dst, a.di, a.n)
@@ -744,11 +769,10 @@ local function Transfer(mode)
     if not Enabled() then return end
     local inv = SlotsOf(InventoryBags())
     local other, toGuildBank, label
-    local j = { kind = "transfer", Next = TransferNext }
+    local j = { kind = "transfer", Next = TransferNext, batch = XFER_BATCH }
     if BankOpen() then
         other = SlotsOf(BankBags())
         j.delay = BAG_DELAY
-        j.batch = BAG_BATCH
         label = "bank"
     elseif GuildBankOpen() then
         local tab = CurrentTab()
@@ -758,7 +782,6 @@ local function Transfer(mode)
         end
         other = TabSlots(tab)
         j.delay = GBANK_DELAY
-        j.batch = GBANK_BATCH
         toGuildBank = true
         label = "guild bank"
         local _, _, _, canDeposit = GetGuildBankTabInfo(tab)
@@ -768,6 +791,10 @@ local function Transfer(mode)
         end
         if mode == "takelike" then
             j.checkWithdraw = WithdrawsLeft(tab)
+            j.withdrawsLeft = function()
+                local _, _, _, _, _, remaining = GetGuildBankTabInfo(tab)
+                return remaining
+            end
         end
     else
         Print("open the bank or the guild bank first.")
